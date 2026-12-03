@@ -13,22 +13,25 @@ from .vit_encoder import ViTEncoder
 
 
 def build_prefix_lm_mask(
-    seq_len: int, prefix_lengths: torch.Tensor, device: torch.device
+    seq_len: int,
+    prefix_lengths: torch.Tensor,
+    device: torch.device,
+    bidirectional_prefix: bool = True,
 ) -> torch.Tensor:
-    """Build per-sample Prefix-LM attention mask of shape (B * nhead, L, L) or (B, L, L).
+    """Build per-sample attention mask of shape (B, L, L).
 
-    Returns boolean mask of shape (B, L, L) where True indicates masked (disallowed).
-    - Positions j < prefix_len are visible to all positions (bidirectional structure context).
-    - Positions j >= prefix_len follow standard causal masking (j <= i).
+    Returns boolean mask where True indicates masked (disallowed):
+    - When bidirectional_prefix=True (default E0): positions j < prefix_len are
+      visible to all positions; j >= prefix_len follow causal masking (j <= i).
+    - When bidirectional_prefix=False (ablation E3): pure causal masking throughout.
     """
     bsz = prefix_lengths.size(0)
     idx = torch.arange(seq_len, device=device)
-    # Causal mask: True where key position j > query position i
     causal = idx.unsqueeze(0) > idx.unsqueeze(1)  # (L, L)
-    # Allow bidirectional attention within prefix (j < prefix_len)
-    is_prefix_key = idx.unsqueeze(0) < prefix_lengths.unsqueeze(1)  # (B, L)
     mask = causal.unsqueeze(0).expand(bsz, -1, -1).clone()
-    mask = mask & (~is_prefix_key.unsqueeze(1))
+    if bidirectional_prefix:
+        is_prefix_key = idx.unsqueeze(0) < prefix_lengths.unsqueeze(1)  # (B, L)
+        mask = mask & (~is_prefix_key.unsqueeze(1))
     return mask
 
 
@@ -52,12 +55,16 @@ class RadicalARViT(nn.Module):
         dec_layers: int = 6,
         dim_feedforward: int = 1536,
         dropout: float = 0.1,
+        use_prefix_bidirectional: bool = True,
+        use_slot_pos_embed: bool = True,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.pad_id = pad_id
         self.nhead = nhead
         self.d_model = d_model
+        self.use_prefix_bidirectional = use_prefix_bidirectional
+        self.use_slot_pos_embed = use_slot_pos_embed
 
         self.encoder = ViTEncoder(
             image_size=image_size,
@@ -117,20 +124,22 @@ class RadicalARViT(nn.Module):
         device = decoder_input.device
 
         positions = torch.arange(seq_len, device=device).unsqueeze(0).expand(bsz, -1)
-        safe_slots = torch.where(
-            step_slot_ids >= 0,
-            step_slot_ids,
-            torch.full_like(step_slot_ids, self.no_slot_idx),
-        )
-        x = (
-            self.token_embed(decoder_input)
-            + self.pos_embed(positions)
-            + self.slot_embed(safe_slots)
-        )
+        x = self.token_embed(decoder_input) + self.pos_embed(positions)
+        if self.use_slot_pos_embed:
+            safe_slots = torch.where(
+                step_slot_ids >= 0,
+                step_slot_ids,
+                torch.full_like(step_slot_ids, self.no_slot_idx),
+            )
+            x = x + self.slot_embed(safe_slots)
         x = self.drop(x)
 
-        prefix_mask = build_prefix_lm_mask(seq_len, prefix_lengths, device=device)
-        # PyTorch MultiheadAttention expects 3D mask of shape (B * nhead, L, L).
+        prefix_mask = build_prefix_lm_mask(
+            seq_len,
+            prefix_lengths,
+            device=device,
+            bidirectional_prefix=self.use_prefix_bidirectional,
+        )
         attn_mask = (
             prefix_mask.unsqueeze(1)
             .expand(bsz, self.nhead, seq_len, seq_len)
@@ -156,6 +165,65 @@ class RadicalARViT(nn.Module):
         )
 
     @torch.no_grad()
+    def extract_cross_attention(
+        self,
+        image: torch.Tensor,
+        prefix_ids: Sequence[int],
+        blank_slot_ids: Sequence[int],
+        radical_ids: Sequence[int],
+    ) -> torch.Tensor:
+        """Extract last-layer cross-attention heatmaps for each radical step.
+
+        Returns:
+            Tensor of shape (num_blanks, grid_size, grid_size) averaged across heads.
+        """
+        if image.dim() == 3:
+            image = image.unsqueeze(0)
+        device = image.device
+        memory = self.encoder(image)
+        plen = len(prefix_ids)
+        seq_in = list(prefix_ids) + list(radical_ids[:-1])
+        dec_in = torch.tensor([seq_in], dtype=torch.long, device=device)
+        slots = [-1] * len(seq_in)
+        for j, s_id in enumerate(blank_slot_ids):
+            if plen - 1 + j < len(slots):
+                slots[plen - 1 + j] = s_id
+        slot_tensor = torch.tensor([slots], dtype=torch.long, device=device)
+        plen_tensor = torch.tensor([plen], dtype=torch.long, device=device)
+
+        captured: List[torch.Tensor] = []
+        last_layer = self.decoder.layers[-1]
+        orig_mha = last_layer._mha_block
+
+        def _capture_mha(x, mem, attn_mask, key_padding_mask, is_causal=False):
+            out, weights = last_layer.multihead_attn(
+                x,
+                mem,
+                mem,
+                attn_mask=attn_mask,
+                key_padding_mask=key_padding_mask,
+                need_weights=True,
+                average_attn_weights=True,
+            )
+            captured.append(weights.detach().cpu())
+            return last_layer.dropout2(out)
+
+        last_layer._mha_block = _capture_mha  # type: ignore[method-assign]
+        try:
+            self.decode_from_memory(memory, dec_in, slot_tensor, plen_tensor)
+        finally:
+            last_layer._mha_block = orig_mha  # type: ignore[method-assign]
+
+        # weights shape: (1, L, N_patches)
+        weights = captured[0][0]
+        g = self.encoder.grid_size
+        step_maps = []
+        for j in range(len(blank_slot_ids)):
+            pos = plen - 1 + j
+            step_maps.append(weights[pos].reshape(g, g))
+        return torch.stack(step_maps, dim=0)
+
+    @torch.no_grad()
     def generate_radicals(
         self,
         image: torch.Tensor,
@@ -165,26 +233,12 @@ class RadicalARViT(nn.Module):
         valid_sequences: Optional[Sequence[Sequence[int]]] = None,
         beam_size: int = 4,
     ) -> List[Tuple[List[int], float]]:
-        """Autoregressively decode radicals for each <BLANK> slot using beam search.
-
-        Args:
-            image: Tensor of shape (1, C, 128, 128).
-            prefix_ids: Token IDs for [BOS, skeleton..., SEP].
-            blank_slot_ids: Ternary-tree slot indices for each <BLANK> in order.
-            allowed_radical_ids: Optional list of valid radical token IDs.
-            valid_sequences: Optional dictionary-constrained sequences of radical IDs
-                matching the skeleton (enables Trie-constrained beam search).
-            beam_size: Number of beams to keep.
-
-        Returns:
-            List of (radical_token_ids, log_prob) sorted by descending log_prob.
-        """
+        """Autoregressively decode radicals for each <BLANK> slot using beam search."""
         device = image.device
-        memory = self.encoder(image)  # (1, N_patches, d_model)
+        memory = self.encoder(image)
         num_blanks = len(blank_slot_ids)
         plen = len(prefix_ids)
 
-        # Build Trie if valid_sequences are provided
         trie: Optional[Dict[Tuple[int, ...], set[int]]] = None
         if valid_sequences:
             trie = {}
@@ -216,7 +270,6 @@ class RadicalARViT(nn.Module):
                 )
                 step_log_probs = F.log_softmax(logits[0, -1], dim=-1)
 
-                # Determine permitted next radical IDs
                 permitted: Optional[Sequence[int]] = None
                 if trie is not None:
                     allowed_set = trie.get(tuple(generated))

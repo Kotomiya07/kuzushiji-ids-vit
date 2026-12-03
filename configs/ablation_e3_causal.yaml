@@ -1,0 +1,50 @@
+# Ablation E3 (Pure Causal Mask) / E4 (No Slot PosEmb) / E8 (Patch 16x16) template
+# Copy or override stage2.use_prefix_bidirectional, stage2.use_slot_pos_embed, image.patch_size
+dataset:
+  hf_repo: "Kotomiya07/kuzushiji-dataset-characters"
+  hf_split: "train"
+
+image:
+  size: 128
+  in_channels: 1
+  patch_size: 8  # Set to 16 for E8 ablation
+
+ids:
+  max_depth: 3
+  max_slots: 40
+
+stage1:
+  d_model: 384
+  nhead: 6
+  enc_layers: 6
+  dec_layers: 4
+  dim_feedforward: 1536
+  dropout: 0.1
+  empty_loss_weight: 0.25
+  batch_size: 128
+  epochs: 50
+  lr: 3.0e-4
+  weight_decay: 0.05
+
+stage2:
+  d_model: 384
+  nhead: 6
+  enc_layers: 6
+  dec_layers: 6
+  dim_feedforward: 1536
+  dropout: 0.1
+  use_prefix_bidirectional: false  # E3: pure causal mask
+  use_slot_pos_embed: true         # Set false for E4 ablation
+  structure_noise_prob: 0.2        # Set 0.0 for E5 ablation
+  batch_size: 128
+  epochs: 60
+  lr: 3.0e-4
+  weight_decay: 0.05
+
+paths:
+  vocab_dir: "data/processed_hf_d3"
+  train_manifest: "data/processed_hf_d3/train.jsonl"
+  val_manifest: "data/processed_hf_d3/val.jsonl"
+  test_seen_manifest: "data/processed_hf_d3/test_seen.jsonl"
+  test_zeroshot_manifest: "data/processed_hf_d3/test_zeroshot.jsonl"
+  checkpoint_dir: "checkpoints_e3_causal"

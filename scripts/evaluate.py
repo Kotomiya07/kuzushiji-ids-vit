@@ -26,6 +26,7 @@ def run_eval(
     in_channels: int,
     device: torch.device,
     hf_dataset: Optional[Any] = None,
+    oracle_structure: bool = False,
 ) -> dict:
     samples = [
         json.loads(line)
@@ -49,7 +50,9 @@ def run_eval(
                 sample["image_path"], size=image_size, in_channels=in_channels
             ).to(device)
 
-        res = pipeline.predict_single(img, top_k=5)
+        res = pipeline.predict_single(
+            img, top_k=5, oracle_ids=sample["ids"] if oracle_structure else None
+        )
         pred_chars = [c for c, _ in res.candidates]
         is_top1 = bool(pred_chars and pred_chars[0] == sample["char"])
         is_top5 = sample["char"] in pred_chars
@@ -90,6 +93,8 @@ def main() -> None:
     parser.add_argument("--split", choices=["seen", "zeroshot"], default="seen")
     parser.add_argument("--beam-size", type=int, default=4)
     parser.add_argument("--no-trie", action="store_true")
+    parser.add_argument("--no-grammar-repair", action="store_true")
+    parser.add_argument("--oracle-structure", action="store_true")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -137,6 +142,8 @@ def main() -> None:
         dec_layers=cfg["stage2"]["dec_layers"],
         dim_feedforward=cfg["stage2"]["dim_feedforward"],
         dropout=cfg["stage2"]["dropout"],
+        use_prefix_bidirectional=cfg["stage2"].get("use_prefix_bidirectional", True),
+        use_slot_pos_embed=cfg["stage2"].get("use_slot_pos_embed", True),
     ).to(device)
     stage2.load_state_dict(torch.load(ckpt_dir / "stage2_best.pt", map_location=device))
 
@@ -147,6 +154,7 @@ def main() -> None:
         stage2_vocab=stage2_vocab,
         matcher=IDSMatcher(char_to_ids),
         max_depth=cfg["ids"]["max_depth"],
+        use_grammar_repair=not args.no_grammar_repair,
         use_trie_constraint=not args.no_trie,
         beam_size=args.beam_size,
     )
@@ -159,6 +167,7 @@ def main() -> None:
         cfg["image"]["in_channels"],
         device,
         hf_dataset=hf_ds,
+        oracle_structure=args.oracle_structure,
     )
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
 

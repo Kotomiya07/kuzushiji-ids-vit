@@ -133,6 +133,8 @@ def main() -> None:
         dec_layers=cfg["stage2"]["dec_layers"],
         dim_feedforward=cfg["stage2"]["dim_feedforward"],
         dropout=cfg["stage2"]["dropout"],
+        use_prefix_bidirectional=cfg["stage2"].get("use_prefix_bidirectional", True),
+        use_slot_pos_embed=cfg["stage2"].get("use_slot_pos_embed", True),
     ).to(device)
 
     optimizer = torch.optim.AdamW(
