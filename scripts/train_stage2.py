@@ -11,7 +11,11 @@ import yaml
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from kuzushiji_ids.dataset import KuzushijiIDSDataset, collate_kuzushiji_batch
+from kuzushiji_ids.dataset import (
+    HFKuzushijiIDSDataset,
+    KuzushijiIDSDataset,
+    collate_kuzushiji_batch,
+)
 from kuzushiji_ids.models import RadicalARViT
 from kuzushiji_ids.vocab import PAD_TOKEN, Vocabulary
 
@@ -46,6 +50,45 @@ def evaluate_stage2(
     return total_loss / max(total_samples, 1), correct_tokens / max(total_tokens, 1)
 
 
+def build_datasets(cfg: dict, struct_vocab: Vocabulary, stage2_vocab: Vocabulary):
+    hf_repo = cfg.get("dataset", {}).get("hf_repo")
+    common = dict(
+        structure_vocab=struct_vocab,
+        stage2_vocab=stage2_vocab,
+        image_size=cfg["image"]["size"],
+        in_channels=cfg["image"]["in_channels"],
+        max_depth=cfg["ids"]["max_depth"],
+    )
+    if hf_repo:
+        from datasets import load_dataset  # type: ignore
+
+        hf_ds = load_dataset(hf_repo, split=cfg["dataset"].get("hf_split", "train"))
+        train_ds = HFKuzushijiIDSDataset(
+            hf_dataset=hf_ds,
+            manifest_path=cfg["paths"]["train_manifest"],
+            structure_noise_prob=cfg["stage2"]["structure_noise_prob"],
+            **common,
+        )
+        val_ds = HFKuzushijiIDSDataset(
+            hf_dataset=hf_ds,
+            manifest_path=cfg["paths"]["val_manifest"],
+            structure_noise_prob=0.0,
+            **common,
+        )
+    else:
+        train_ds = KuzushijiIDSDataset(
+            manifest_path=cfg["paths"]["train_manifest"],
+            structure_noise_prob=cfg["stage2"]["structure_noise_prob"],
+            **common,
+        )
+        val_ds = KuzushijiIDSDataset(
+            manifest_path=cfg["paths"]["val_manifest"],
+            structure_noise_prob=0.0,
+            **common,
+        )
+    return train_ds, val_ds
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Stage 2 RadicalARViT")
     parser.add_argument("--config", type=Path, required=True)
@@ -59,24 +102,7 @@ def main() -> None:
     stage2_vocab = Vocabulary.load(vocab_dir / "stage2_vocab.json")
     pad_id = stage2_vocab.token_to_id[PAD_TOKEN]
 
-    train_ds = KuzushijiIDSDataset(
-        manifest_path=cfg["paths"]["train_manifest"],
-        structure_vocab=struct_vocab,
-        stage2_vocab=stage2_vocab,
-        image_size=cfg["image"]["size"],
-        in_channels=cfg["image"]["in_channels"],
-        max_depth=cfg["ids"]["max_depth"],
-        structure_noise_prob=cfg["stage2"]["structure_noise_prob"],
-    )
-    val_ds = KuzushijiIDSDataset(
-        manifest_path=cfg["paths"]["val_manifest"],
-        structure_vocab=struct_vocab,
-        stage2_vocab=stage2_vocab,
-        image_size=cfg["image"]["size"],
-        in_channels=cfg["image"]["in_channels"],
-        max_depth=cfg["ids"]["max_depth"],
-        structure_noise_prob=0.0,
-    )
+    train_ds, val_ds = build_datasets(cfg, struct_vocab, stage2_vocab)
 
     collate_fn = partial(collate_kuzushiji_batch, pad_id=pad_id)
     train_loader = DataLoader(

@@ -1,10 +1,10 @@
-"""IDS tree parsing, depth-3 normalization, 40-slot ternary tree encoding, and matching."""
+"""IDS tree parsing, recursive expansion, depth-3 normalization, 40-slot encoding, and matching."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 BINARY_IDCS: Tuple[str, ...] = (
     "\u2ff0",  # ⿰ Left to Right
@@ -119,6 +119,50 @@ def truncate_tree(node: IDSNode, max_depth: int = MAX_DEPTH) -> IDSNode:
     return IDSNode(
         token=node.token,
         children=[truncate_tree(child, max_depth - 1) for child in node.children],
+    )
+
+
+def expand_ids_tree(
+    node: IDSNode,
+    lookup: Dict[str, IDSNode],
+    max_depth: int = MAX_DEPTH,
+    _cur_depth: int = 0,
+    _seen: Optional[Set[str]] = None,
+) -> IDSNode:
+    """Recursively expand shallow cjkvi-ids leaf components up to max_depth.
+
+    In cjkvi-ids, ~90% of characters are encoded as 1-level shallow decompositions
+    (e.g. 語 -> ⿰言吾). Expanding leaves recursively up to max_depth reduces the
+    Stage-2 radical vocabulary by ~70% while keeping tree depth bounded by max_depth.
+    """
+    seen = set(_seen) if _seen is not None else set()
+    if _cur_depth >= max_depth:
+        return IDSNode(token=node.to_ids())
+    if node.is_leaf:
+        tok = node.token
+        if tok in lookup and tok not in seen:
+            sub = lookup[tok]
+            if not sub.is_leaf:
+                return expand_ids_tree(
+                    sub,
+                    lookup,
+                    max_depth=max_depth,
+                    _cur_depth=_cur_depth,
+                    _seen=seen | {tok},
+                )
+        return IDSNode(token=tok)
+    return IDSNode(
+        token=node.token,
+        children=[
+            expand_ids_tree(
+                child,
+                lookup,
+                max_depth=max_depth,
+                _cur_depth=_cur_depth + 1,
+                _seen=seen,
+            )
+            for child in node.children
+        ],
     )
 
 

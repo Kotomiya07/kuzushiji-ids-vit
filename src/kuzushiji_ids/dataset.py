@@ -25,14 +25,16 @@ from .ids_tree import (
 from .vocab import BOS_TOKEN, EOS_TOKEN, PAD_TOKEN, SEP_TOKEN, Vocabulary
 
 
-def load_image_128(path: str | Path, size: int = 128, in_channels: int = 1) -> torch.Tensor:
-    """Load an image, pad to square preserving aspect ratio, and resize to 128x128."""
+def preprocess_pil_image_128(
+    img: Image.Image, size: int = 128, in_channels: int = 1
+) -> torch.Tensor:
+    """Pad a PIL image to square preserving aspect ratio, resize to 128x128, and normalize."""
     mode = "L" if in_channels == 1 else "RGB"
-    img = Image.open(path).convert(mode)
-    w, h = img.size
+    converted = img.convert(mode)
+    w, h = converted.size
     side = max(w, h)
     fill = 255 if mode == "L" else (255, 255, 255)
-    padded = ImageOps.pad(img, (side, side), color=fill, centering=(0.5, 0.5))
+    padded = ImageOps.pad(converted, (side, side), color=fill, centering=(0.5, 0.5))
     resized = padded.resize((size, size), Image.Resampling.BICUBIC)
     arr = np.asarray(resized, dtype=np.float32) / 255.0
     if in_channels == 1:
@@ -42,14 +44,14 @@ def load_image_128(path: str | Path, size: int = 128, in_channels: int = 1) -> t
     return torch.from_numpy(arr)
 
 
-class KuzushijiIDSDataset(Dataset):
-    """Manifest-backed dataset for Stage 1 and Stage 2 training.
+def load_image_128(path: str | Path, size: int = 128, in_channels: int = 1) -> torch.Tensor:
+    """Load an image from disk and preprocess to (C, 128, 128)."""
+    with Image.open(path) as img:
+        return preprocess_pil_image_128(img, size=size, in_channels=in_channels)
 
-    Each JSONL line must have:
-        {"image_path": "...", "char": "明", "ids": "⿰日月"}
-    Optional field for Stage 2 noise mixing:
-        "pred_slots": [list of 40 slot tokens from Stage 1]
-    """
+
+class _BaseKuzushijiIDSDataset(Dataset):
+    """Shared IDS encoding and skeleton perturbation logic for manifest-backed datasets."""
 
     def __init__(
         self,
@@ -96,11 +98,7 @@ class KuzushijiIDSDataset(Dataset):
             perturbed[pos] = random.choice(choices)
         return perturbed, blank_slot_ids
 
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
-        sample = self.samples[idx]
-        image = load_image_128(
-            sample["image_path"], size=self.image_size, in_channels=self.in_channels
-        )
+    def _encode_sample(self, image: torch.Tensor, sample: Dict[str, Any]) -> Dict[str, Any]:
         node = truncate_tree(parse_ids(sample["ids"]), max_depth=self.max_depth)
         slots = encode_skeleton_to_slots(node, max_depth=self.max_depth)
         slot_targets = torch.tensor(
@@ -124,11 +122,67 @@ class KuzushijiIDSDataset(Dataset):
             "image": image,
             "char": sample["char"],
             "ids": node.to_ids(),
+            "tier": sample.get("tier", "unknown"),
             "slot_targets": slot_targets,
             "prefix_ids": torch.tensor(prefix_ids, dtype=torch.long),
             "target_ids": torch.tensor(target_ids, dtype=torch.long),
             "blank_slot_ids": torch.tensor(blank_slot_ids, dtype=torch.long),
         }
+
+
+class KuzushijiIDSDataset(_BaseKuzushijiIDSDataset):
+    """Disk-image manifest dataset for Stage 1 and Stage 2 training.
+
+    Each JSONL line must have:
+        {"image_path": "...", "char": "明", "ids": "⿰日月"}
+    Optional field for Stage 2 noise mixing:
+        "pred_slots": [list of slot tokens from Stage 1]
+    """
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        sample = self.samples[idx]
+        image = load_image_128(
+            sample["image_path"], size=self.image_size, in_channels=self.in_channels
+        )
+        return self._encode_sample(image, sample)
+
+
+class HFKuzushijiIDSDataset(_BaseKuzushijiIDSDataset):
+    """Hugging Face Arrow-backed dataset reading directly from `hf_index` without PNG extraction.
+
+    Each JSONL line produced by `scripts/prepare_hf_splits.py` has:
+        {"hf_index": 12345, "char": "明", "ids": "⿰日月", "tier": "head", "book_id": "..."}
+    """
+
+    def __init__(
+        self,
+        hf_dataset: Any,
+        manifest_path: str | Path,
+        structure_vocab: Vocabulary,
+        stage2_vocab: Vocabulary,
+        image_size: int = 128,
+        in_channels: int = 1,
+        max_depth: int = MAX_DEPTH,
+        structure_noise_prob: float = 0.0,
+    ) -> None:
+        super().__init__(
+            manifest_path=manifest_path,
+            structure_vocab=structure_vocab,
+            stage2_vocab=stage2_vocab,
+            image_size=image_size,
+            in_channels=in_channels,
+            max_depth=max_depth,
+            structure_noise_prob=structure_noise_prob,
+        )
+        self.hf_dataset = hf_dataset
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        sample = self.samples[idx]
+        hf_row = self.hf_dataset[int(sample["hf_index"])]
+        image = preprocess_pil_image_128(
+            hf_row["image"], size=self.image_size, in_channels=self.in_channels
+        )
+        return self._encode_sample(image, sample)
 
 
 def collate_kuzushiji_batch(
@@ -143,12 +197,8 @@ def collate_kuzushiji_batch(
     max_target = max(len(b["target_ids"]) for b in batch)
     total_len = max_prefix + max_target
 
-    # Build unified Prefix-LM input & label tensors:
-    # decoder_input: [prefix (padded on right of prefix? No, align prefix+target per sample)]
-    # For clean Prefix-LM masking, keep prefix_len per sample and pad on the right.
     decoder_input = torch.full((bsz, total_len), pad_id, dtype=torch.long)
     decoder_labels = torch.full((bsz, total_len), -100, dtype=torch.long)
-    # Slot ID for each AR generation step (0..39); -1 means non-radical position.
     step_slot_ids = torch.full((bsz, total_len), -1, dtype=torch.long)
     prefix_lengths = torch.zeros(bsz, dtype=torch.long)
 
@@ -160,18 +210,10 @@ def collate_kuzushiji_batch(
         tlen = len(t)
         prefix_lengths[i] = plen
 
-        # Input sequence at positions 0..plen+tlen-2 predicts next token at 1..plen+tlen-1.
-        # Specifically:
-        #   pos 0..plen-1: [BOS, skel..., SEP]  (bidirectional prefix)
-        #   pos plen..plen+tlen-2: [r_1, ..., r_k] (causal AR inputs)
-        # Labels:
-        #   pos plen-1 predicts r_1, ..., pos plen+tlen-2 predicts EOS.
         seq_in = torch.cat([p, t[:-1]], dim=0)
         decoder_input[i, : len(seq_in)] = seq_in
         decoder_labels[i, plen - 1 : plen - 1 + tlen] = t
 
-        # Align step_slot_ids with positions that predict each radical r_j:
-        # position (plen - 1 + j) predicts r_{j+1}, which corresponds to b_slots[j].
         for j, slot_idx in enumerate(b_slots.tolist()):
             step_slot_ids[i, plen - 1 + j] = slot_idx
 
@@ -184,4 +226,5 @@ def collate_kuzushiji_batch(
         "prefix_lengths": prefix_lengths,
         "chars": [b["char"] for b in batch],
         "ids": [b["ids"] for b in batch],
+        "tiers": [b["tier"] for b in batch],
     }

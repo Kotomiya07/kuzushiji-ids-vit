@@ -1,16 +1,18 @@
-"""End-to-end evaluation script for Seen and Zero-Shot splits."""
+"""End-to-end evaluation script for Seen (Head/Medium/Tail) and Zero-Shot splits."""
 
 from __future__ import annotations
 
 import argparse
 import json
+from collections import defaultdict
 from pathlib import Path
+from typing import Any, Optional
 
 import torch
 import yaml
 from tqdm import tqdm
 
-from kuzushiji_ids.dataset import load_image_128
+from kuzushiji_ids.dataset import load_image_128, preprocess_pil_image_128
 from kuzushiji_ids.ids_tree import IDSMatcher
 from kuzushiji_ids.models import RadicalARViT, StructureViT
 from kuzushiji_ids.pipeline import TwoStageIDSPipeline
@@ -23,6 +25,7 @@ def run_eval(
     image_size: int,
     in_channels: int,
     device: torch.device,
+    hf_dataset: Optional[Any] = None,
 ) -> dict:
     samples = [
         json.loads(line)
@@ -32,26 +35,52 @@ def run_eval(
     top1 = 0
     top5 = 0
     ids_exact = 0
+    tier_stats = defaultdict(lambda: {"n": 0, "top1": 0, "top5": 0, "ids_em": 0})
 
     for sample in tqdm(samples, desc=f"Eval {manifest_path.name}"):
-        img = load_image_128(
-            sample["image_path"], size=image_size, in_channels=in_channels
-        ).to(device)
+        if hf_dataset is not None and "hf_index" in sample:
+            img = preprocess_pil_image_128(
+                hf_dataset[int(sample["hf_index"])]["image"],
+                size=image_size,
+                in_channels=in_channels,
+            ).to(device)
+        else:
+            img = load_image_128(
+                sample["image_path"], size=image_size, in_channels=in_channels
+            ).to(device)
+
         res = pipeline.predict_single(img, top_k=5)
         pred_chars = [c for c, _ in res.candidates]
-        if pred_chars and pred_chars[0] == sample["char"]:
-            top1 += 1
-        if sample["char"] in pred_chars:
-            top5 += 1
-        if res.predicted_ids == sample["ids"]:
-            ids_exact += 1
+        is_top1 = bool(pred_chars and pred_chars[0] == sample["char"])
+        is_top5 = sample["char"] in pred_chars
+        is_ids_em = res.predicted_ids == sample["ids"]
+
+        top1 += int(is_top1)
+        top5 += int(is_top5)
+        ids_exact += int(is_ids_em)
+
+        tier = sample.get("tier", "unknown")
+        tier_stats[tier]["n"] += 1
+        tier_stats[tier]["top1"] += int(is_top1)
+        tier_stats[tier]["top5"] += int(is_top5)
+        tier_stats[tier]["ids_em"] += int(is_ids_em)
 
     n = max(len(samples), 1)
+    by_tier = {
+        t: {
+            "num_samples": st["n"],
+            "top1_acc": st["top1"] / max(st["n"], 1),
+            "top5_acc": st["top5"] / max(st["n"], 1),
+            "ids_exact_match": st["ids_em"] / max(st["n"], 1),
+        }
+        for t, st in sorted(tier_stats.items())
+    }
     return {
         "num_samples": len(samples),
         "top1_acc": top1 / n,
         "top5_acc": top5 / n,
         "ids_exact_match": ids_exact / n,
+        "by_tier": by_tier,
     }
 
 
@@ -72,6 +101,13 @@ def main() -> None:
     stage2_vocab = Vocabulary.load(vocab_dir / "stage2_vocab.json")
     char_to_ids = json.loads((vocab_dir / "char_to_ids.json").read_text(encoding="utf-8"))
     pad_id = stage2_vocab.token_to_id[PAD_TOKEN]
+
+    hf_ds = None
+    hf_repo = cfg.get("dataset", {}).get("hf_repo")
+    if hf_repo:
+        from datasets import load_dataset  # type: ignore
+
+        hf_ds = load_dataset(hf_repo, split=cfg["dataset"].get("hf_split", "train"))
 
     stage1 = StructureViT(
         num_structure_classes=len(struct_vocab),
@@ -122,6 +158,7 @@ def main() -> None:
         cfg["image"]["size"],
         cfg["image"]["in_channels"],
         device,
+        hf_dataset=hf_ds,
     )
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
 

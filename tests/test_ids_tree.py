@@ -1,4 +1,4 @@
-"""Unit tests for IDS tree parsing, depth-3 truncation, 40-slot encoding, and matching."""
+"""Unit tests for IDS tree parsing, recursive expansion, depth-3 truncation, 40-slot encoding, and matching."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from kuzushiji_ids.ids_tree import (
     MAX_SLOTS,
     decode_slots_to_skeleton,
     encode_skeleton_to_slots,
+    expand_ids_tree,
     extract_skeleton_and_radicals,
     fill_skeleton_with_radicals,
     parse_ids,
@@ -47,6 +48,25 @@ class TestIDSTree(unittest.TestCase):
         self.assertEqual(rads, ["木", "艹", "日", "⿰月火"])
         self.assertEqual(len(blanks), 4)
         self.assertEqual(fill_skeleton_with_radicals(skel, rads), deep_ids)
+
+    def test_recursive_expansion_respects_max_depth_and_cycles(self) -> None:
+        lookup = {
+            "語": parse_ids("⿰言吾"),
+            "吾": parse_ids("⿱五口"),
+            "五": parse_ids("⿱一𫝀"),
+            "A": parse_ids("⿰AB"),  # self-referential cycle guard test
+        }
+        expanded_d3 = expand_ids_tree(lookup["語"], lookup, max_depth=3, _seen={"語"})
+        self.assertEqual(expanded_d3.to_ids(), "⿰言⿱⿱一𫝀口")
+        self.assertLessEqual(expanded_d3.depth(), 3)
+
+        expanded_d2 = expand_ids_tree(lookup["語"], lookup, max_depth=2, _seen={"語"})
+        self.assertEqual(expanded_d2.to_ids(), "⿰言⿱五口")
+        self.assertLessEqual(expanded_d2.depth(), 2)
+
+        # Cycle should terminate without RecursionError
+        cyc = expand_ids_tree(lookup["A"], lookup, max_depth=3, _seen={"A"})
+        self.assertEqual(cyc.to_ids(), "⿰AB")
 
     def test_40_slot_encode_decode_roundtrip(self) -> None:
         for ids in ["木", "⿰日月", "⿲彳圭亍", "⿰亻⿱田心"]:

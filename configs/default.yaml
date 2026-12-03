@@ -1,3 +1,7 @@
+dataset:
+  hf_repo: "Kotomiya07/kuzushiji-dataset-characters"
+  hf_split: "train"
+
 image:
   size: 128
   in_channels: 1
@@ -34,9 +38,9 @@ stage2:
   weight_decay: 0.05
 
 paths:
-  vocab_dir: "data/processed"
-  train_manifest: "data/processed/train.jsonl"
-  val_manifest: "data/processed/val.jsonl"
-  test_seen_manifest: "data/processed/test_seen.jsonl"
-  test_zeroshot_manifest: "data/processed/test_zeroshot.jsonl"
+  vocab_dir: "data/processed_hf_d3"
+  train_manifest: "data/processed_hf_d3/train.jsonl"
+  val_manifest: "data/processed_hf_d3/val.jsonl"
+  test_seen_manifest: "data/processed_hf_d3/test_seen.jsonl"
+  test_zeroshot_manifest: "data/processed_hf_d3/test_zeroshot.jsonl"
   checkpoint_dir: "checkpoints"
