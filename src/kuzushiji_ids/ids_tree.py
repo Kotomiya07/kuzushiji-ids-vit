@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 BINARY_IDCS: Tuple[str, ...] = (
@@ -129,12 +130,7 @@ def expand_ids_tree(
     _cur_depth: int = 0,
     _seen: Optional[Set[str]] = None,
 ) -> IDSNode:
-    """Recursively expand shallow cjkvi-ids leaf components up to max_depth.
-
-    In cjkvi-ids, ~90% of characters are encoded as 1-level shallow decompositions
-    (e.g. 語 -> ⿰言吾). Expanding leaves recursively up to max_depth reduces the
-    Stage-2 radical vocabulary by ~70% while keeping tree depth bounded by max_depth.
-    """
+    """Recursively expand shallow cjkvi-ids leaf components up to max_depth."""
     seen = set(_seen) if _seen is not None else set()
     if _cur_depth >= max_depth:
         return IDSNode(token=node.to_ids())
@@ -185,11 +181,7 @@ def child_slot(parent_idx: int, child_order: int) -> int:
 
 
 def encode_skeleton_to_slots(node: IDSNode, max_depth: int = MAX_DEPTH) -> List[str]:
-    """Encode a depth<=max_depth IDSNode tree into fixed ternary-tree slots.
-
-    Internal nodes store their IDC character; leaves store BLANK_TOKEN;
-    unused positions store EMPTY_TOKEN.
-    """
+    """Encode a depth<=max_depth IDSNode tree into fixed ternary-tree slots."""
     num_slots = sum(3**d for d in range(max_depth + 1))
     slots = [EMPTY_TOKEN] * num_slots
 
@@ -208,13 +200,7 @@ def encode_skeleton_to_slots(node: IDSNode, max_depth: int = MAX_DEPTH) -> List[
 def extract_skeleton_and_radicals(
     node: IDSNode, max_depth: int = MAX_DEPTH
 ) -> Tuple[List[str], List[str], List[int]]:
-    """Extract prefix-order skeleton tokens, ordered radicals, and blank slot IDs.
-
-    Returns:
-        skeleton_tokens: e.g. ["⿰", "<BLANK>", "⿱", "<BLANK>", "<BLANK>"]
-        radical_tokens:  e.g. ["亻", "日", "月"]
-        blank_slot_ids:  ternary-tree slot indices corresponding to each <BLANK>
-    """
+    """Extract prefix-order skeleton tokens, ordered radicals, and blank slot IDs."""
     truncated = truncate_tree(node, max_depth=max_depth)
     skeleton_tokens: List[str] = []
     radical_tokens: List[str] = []
@@ -280,13 +266,7 @@ def repair_slot_predictions(
     id_to_token: Sequence[str],
     max_depth: int = MAX_DEPTH,
 ) -> List[str]:
-    """Decode Stage-1 per-slot logits into a guaranteed-valid ternary tree.
-
-    Enforces:
-    - Active root and child slots cannot be EMPTY_TOKEN.
-    - Slots at depth == max_depth must be BLANK_TOKEN.
-    - Children beyond a parent's IDC arity (or under BLANK_TOKEN) are EMPTY_TOKEN.
-    """
+    """Decode Stage-1 per-slot logits into a guaranteed-valid ternary tree."""
     num_slots = sum(3**d for d in range(max_depth + 1))
     repaired = [EMPTY_TOKEN] * num_slots
     token_to_id = {tok: i for i, tok in enumerate(id_to_token)}
@@ -316,61 +296,91 @@ def repair_slot_predictions(
     return repaired
 
 
-def levenshtein_distance(a: Sequence[str], b: Sequence[str]) -> int:
-    """Compute token-level Levenshtein edit distance."""
+def levenshtein_distance(a: Sequence[str], b: Sequence[str], max_dist: Optional[int] = None) -> int:
+    """Compute token-level Levenshtein edit distance with optional early-exit bound."""
     if len(a) < len(b):
         a, b = b, a
+    if max_dist is not None and (len(a) - len(b)) > max_dist:
+        return max_dist + 1
     prev = list(range(len(b) + 1))
     for i, tok_a in enumerate(a, start=1):
         curr = [i]
+        row_min = i
         for j, tok_b in enumerate(b, start=1):
             cost = 0 if tok_a == tok_b else 1
-            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr.append(val)
+            if val < row_min:
+                row_min = val
+        if max_dist is not None and row_min > max_dist:
+            return max_dist + 1
         prev = curr
     return prev[-1]
 
 
 class IDSMatcher:
-    """Map generated IDS strings to target character classes with edit-distance fallback."""
+    """Map generated IDS strings to target character classes with O(1) skeleton index and cached fallback."""
 
-    def __init__(self, char_to_ids: Dict[str, List[str]]) -> None:
+    def __init__(self, char_to_ids: Dict[str, List[str]], max_depth: int = MAX_DEPTH) -> None:
         self.char_to_ids = char_to_ids
+        self.max_depth = max_depth
         self.ids_to_chars: Dict[str, List[str]] = {}
-        self._tokenized_entries: List[Tuple[str, List[str]]] = []
+        self._tokenized_entries: List[Tuple[str, Tuple[str, ...]]] = []
+        self._skeleton_to_radicals: Dict[Tuple[str, ...], List[Tuple[str, ...]]] = {}
+
         for ch, ids_list in char_to_ids.items():
             for ids_str in ids_list:
                 self.ids_to_chars.setdefault(ids_str, []).append(ch)
-                self._tokenized_entries.append((ch, tokenize_ids(ids_str)))
+                self._tokenized_entries.append((ch, tuple(tokenize_ids(ids_str))))
+
+        # Pre-index skeleton -> valid radical tuples once for O(1) Trie lookup during inference
+        for ids_str in self.ids_to_chars:
+            try:
+                node = truncate_tree(parse_ids(ids_str), max_depth=max_depth)
+            except ValueError:
+                continue
+            skel, rads, _ = extract_skeleton_and_radicals(node, max_depth=max_depth)
+            self._skeleton_to_radicals.setdefault(tuple(skel), []).append(tuple(rads))
+
+        # Instance-scoped LRU cache for repeated predicted IDS strings
+        self._match_cached = lru_cache(maxsize=16384)(self._match_uncached)
 
     def match(self, pred_ids: str, top_k: int = 5) -> List[Tuple[str, int]]:
         """Return up to top_k (character, edit_distance) candidates."""
+        return list(self._match_cached(pred_ids, top_k))
+
+    def _match_uncached(self, pred_ids: str, top_k: int) -> Tuple[Tuple[str, int], ...]:
         if pred_ids in self.ids_to_chars:
             exact = [(ch, 0) for ch in self.ids_to_chars[pred_ids]]
             if len(exact) >= top_k:
-                return exact[:top_k]
+                return tuple(exact[:top_k])
 
-        pred_tokens = tokenize_ids(pred_ids)
+        pred_tokens = tuple(tokenize_ids(pred_ids))
+        pred_len = len(pred_tokens)
         best_per_char: Dict[str, int] = {}
+
+        # Maintain an upper bound once we have top_k candidates to prune distant entries
+        bound: Optional[int] = None
         for ch, ref_tokens in self._tokenized_entries:
-            dist = levenshtein_distance(pred_tokens, ref_tokens)
-            if ch not in best_per_char or dist < best_per_char[ch]:
+            if bound is not None and abs(pred_len - len(ref_tokens)) > bound:
+                continue
+            dist = levenshtein_distance(pred_tokens, ref_tokens, max_dist=bound)
+            if bound is not None and dist > bound:
+                continue
+            prev_best = best_per_char.get(ch)
+            if prev_best is None or dist < prev_best:
                 best_per_char[ch] = dist
+                if len(best_per_char) >= top_k:
+                    # Tighten bound lazily when bucket grows
+                    if bound is None or dist < bound:
+                        top_dists = sorted(best_per_char.values())[:top_k]
+                        bound = top_dists[-1]
 
         ranked = sorted(best_per_char.items(), key=lambda x: (x[1], x[0]))
-        return ranked[:top_k]
+        return tuple(ranked[:top_k])
 
     def allowed_radicals_for_skeleton(
         self, skeleton_tokens: Sequence[str]
     ) -> List[Tuple[str, ...]]:
-        """Return all valid radical tuples in the dictionary matching a skeleton."""
-        valid: List[Tuple[str, ...]] = []
-        skel_tuple = tuple(skeleton_tokens)
-        for ids_str in self.ids_to_chars:
-            try:
-                node = truncate_tree(parse_ids(ids_str), max_depth=MAX_DEPTH)
-            except ValueError:
-                continue
-            skel, rads, _ = extract_skeleton_and_radicals(node, max_depth=MAX_DEPTH)
-            if tuple(skel) == skel_tuple:
-                valid.append(tuple(rads))
-        return valid
+        """O(1) lookup of all valid radical tuples in the dictionary matching a skeleton."""
+        return self._skeleton_to_radicals.get(tuple(skeleton_tokens), [])

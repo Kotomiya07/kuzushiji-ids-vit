@@ -1,4 +1,4 @@
-"""Train Stage 1: Non-Autoregressive Structure Estimation ViT."""
+"""Train Stage 1: Non-Autoregressive Structure Estimation ViT (AMP + TF32 optimized)."""
 
 from __future__ import annotations
 
@@ -18,31 +18,40 @@ from kuzushiji_ids.dataset import (
 )
 from kuzushiji_ids.ids_tree import EMPTY_TOKEN
 from kuzushiji_ids.models import StructureViT
+from kuzushiji_ids.train_utils import (
+    amp_autocast,
+    configure_torch_performance,
+    make_dataloader_kwargs,
+    make_grad_scaler,
+    select_amp_dtype,
+)
 from kuzushiji_ids.vocab import PAD_TOKEN, Vocabulary
 
 
+@torch.inference_mode()
 def evaluate_stage1(
     model: StructureViT,
     loader: DataLoader,
     empty_id: int,
     empty_weight: float,
     device: torch.device,
+    amp_dtype: torch.dtype | None,
 ) -> tuple[float, float]:
     model.eval()
     total_loss = 0.0
     exact_matches = 0
     total_samples = 0
 
-    with torch.no_grad():
-        for batch in loader:
-            images = batch["images"].to(device)
-            targets = batch["slot_targets"].to(device)
+    for batch in loader:
+        images = batch["images"].to(device, non_blocking=True)
+        targets = batch["slot_targets"].to(device, non_blocking=True)
+        with amp_autocast(device, amp_dtype):
             logits = model(images)
             loss = model.compute_loss(logits, targets, empty_id, empty_weight)
-            total_loss += loss.item() * images.size(0)
-            preds = logits.argmax(dim=-1)
-            exact_matches += (preds == targets).all(dim=1).sum().item()
-            total_samples += images.size(0)
+        total_loss += loss.item() * images.size(0)
+        preds = logits.argmax(dim=-1)
+        exact_matches += (preds == targets).all(dim=1).sum().item()
+        total_samples += images.size(0)
 
     return total_loss / max(total_samples, 1), exact_matches / max(total_samples, 1)
 
@@ -79,10 +88,16 @@ def build_datasets(cfg: dict, struct_vocab: Vocabulary, stage2_vocab: Vocabulary
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Stage 1 StructureViT")
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--amp", choices=["auto", "bf16", "fp16", "off"], default="auto")
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    configure_torch_performance(device)
+    amp_dtype = select_amp_dtype(device, args.amp)
+    scaler = make_grad_scaler(device, amp_dtype)
 
     vocab_dir = Path(cfg["paths"]["vocab_dir"])
     struct_vocab = Vocabulary.load(vocab_dir / "structure_vocab.json")
@@ -93,22 +108,23 @@ def main() -> None:
     train_ds, val_ds = build_datasets(cfg, struct_vocab, stage2_vocab)
 
     collate_fn = partial(collate_kuzushiji_batch, pad_id=pad_id)
+    dl_kwargs = make_dataloader_kwargs(device, num_workers=args.num_workers)
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg["stage1"]["batch_size"],
         shuffle=True,
-        num_workers=4,
         collate_fn=collate_fn,
+        **dl_kwargs,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=cfg["stage1"]["batch_size"],
         shuffle=False,
-        num_workers=4,
         collate_fn=collate_fn,
+        **dl_kwargs,
     )
 
-    model = StructureViT(
+    raw_model = StructureViT(
         num_structure_classes=len(struct_vocab),
         max_slots=cfg["ids"]["max_slots"],
         image_size=cfg["image"]["size"],
@@ -121,11 +137,13 @@ def main() -> None:
         dim_feedforward=cfg["stage1"]["dim_feedforward"],
         dropout=cfg["stage1"]["dropout"],
     ).to(device)
+    model = torch.compile(raw_model) if args.compile else raw_model
 
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        raw_model.parameters(),
         lr=cfg["stage1"]["lr"],
         weight_decay=cfg["stage1"]["weight_decay"],
+        fused=device.type == "cuda",
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=cfg["stage1"]["epochs"]
@@ -139,21 +157,24 @@ def main() -> None:
         model.train()
         running_loss = 0.0
         for batch in tqdm(train_loader, desc=f"Stage1 Epoch {epoch}"):
-            images = batch["images"].to(device)
-            targets = batch["slot_targets"].to(device)
-            optimizer.zero_grad()
-            logits = model(images)
-            loss = model.compute_loss(
-                logits, targets, empty_id, cfg["stage1"]["empty_loss_weight"]
-            )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
+            images = batch["images"].to(device, non_blocking=True)
+            targets = batch["slot_targets"].to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with amp_autocast(device, amp_dtype):
+                logits = model(images)
+                loss = raw_model.compute_loss(
+                    logits, targets, empty_id, cfg["stage1"]["empty_loss_weight"]
+                )
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
             running_loss += loss.item()
         scheduler.step()
 
         val_loss, val_em = evaluate_stage1(
-            model, val_loader, empty_id, cfg["stage1"]["empty_loss_weight"], device
+            model, val_loader, empty_id, cfg["stage1"]["empty_loss_weight"], device, amp_dtype
         )
         print(
             f"[Epoch {epoch:03d}] train_loss={running_loss/max(len(train_loader),1):.4f} "
@@ -161,7 +182,7 @@ def main() -> None:
         )
         if val_em > best_em:
             best_em = val_em
-            torch.save(model.state_dict(), ckpt_dir / "stage1_best.pt")
+            torch.save(raw_model.state_dict(), ckpt_dir / "stage1_best.pt")
 
 
 if __name__ == "__main__":

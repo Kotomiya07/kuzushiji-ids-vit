@@ -1,9 +1,10 @@
-"""End-to-end evaluation script for Seen (Head/Medium/Tail) and Zero-Shot splits."""
+"""End-to-end evaluation script for Seen (Head/Medium/Tail) and Zero-Shot splits (AMP optimized)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Optional
@@ -16,6 +17,7 @@ from kuzushiji_ids.dataset import load_image_128, preprocess_pil_image_128
 from kuzushiji_ids.ids_tree import IDSMatcher
 from kuzushiji_ids.models import RadicalARViT, StructureViT
 from kuzushiji_ids.pipeline import TwoStageIDSPipeline
+from kuzushiji_ids.train_utils import configure_torch_performance, select_amp_dtype
 from kuzushiji_ids.vocab import PAD_TOKEN, Vocabulary
 
 
@@ -38,17 +40,18 @@ def run_eval(
     ids_exact = 0
     tier_stats = defaultdict(lambda: {"n": 0, "top1": 0, "top5": 0, "ids_em": 0})
 
+    t0 = time.perf_counter()
     for sample in tqdm(samples, desc=f"Eval {manifest_path.name}"):
         if hf_dataset is not None and "hf_index" in sample:
             img = preprocess_pil_image_128(
                 hf_dataset[int(sample["hf_index"])]["image"],
                 size=image_size,
                 in_channels=in_channels,
-            ).to(device)
+            ).to(device, non_blocking=True)
         else:
             img = load_image_128(
                 sample["image_path"], size=image_size, in_channels=in_channels
-            ).to(device)
+            ).to(device, non_blocking=True)
 
         res = pipeline.predict_single(
             img, top_k=5, oracle_ids=sample["ids"] if oracle_structure else None
@@ -68,6 +71,7 @@ def run_eval(
         tier_stats[tier]["top5"] += int(is_top5)
         tier_stats[tier]["ids_em"] += int(is_ids_em)
 
+    elapsed = time.perf_counter() - t0
     n = max(len(samples), 1)
     by_tier = {
         t: {
@@ -83,6 +87,7 @@ def run_eval(
         "top1_acc": top1 / n,
         "top5_acc": top5 / n,
         "ids_exact_match": ids_exact / n,
+        "ms_per_char": round(1000.0 * elapsed / n, 3),
         "by_tier": by_tier,
     }
 
@@ -92,6 +97,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--split", choices=["seen", "zeroshot"], default="seen")
     parser.add_argument("--beam-size", type=int, default=4)
+    parser.add_argument("--amp", choices=["auto", "bf16", "fp16", "off"], default="auto")
     parser.add_argument("--no-trie", action="store_true")
     parser.add_argument("--no-grammar-repair", action="store_true")
     parser.add_argument("--oracle-structure", action="store_true")
@@ -99,6 +105,8 @@ def main() -> None:
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    configure_torch_performance(device)
+    amp_dtype = select_amp_dtype(device, args.amp)
 
     vocab_dir = Path(cfg["paths"]["vocab_dir"])
     ckpt_dir = Path(cfg["paths"]["checkpoint_dir"])
@@ -152,11 +160,12 @@ def main() -> None:
         stage2_model=stage2,
         structure_vocab=struct_vocab,
         stage2_vocab=stage2_vocab,
-        matcher=IDSMatcher(char_to_ids),
+        matcher=IDSMatcher(char_to_ids, max_depth=cfg["ids"]["max_depth"]),
         max_depth=cfg["ids"]["max_depth"],
         use_grammar_repair=not args.no_grammar_repair,
         use_trie_constraint=not args.no_trie,
         beam_size=args.beam_size,
+        amp_dtype=amp_dtype,
     )
 
     manifest_key = "test_seen_manifest" if args.split == "seen" else "test_zeroshot_manifest"

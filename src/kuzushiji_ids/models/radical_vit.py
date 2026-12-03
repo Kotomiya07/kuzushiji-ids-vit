@@ -18,13 +18,7 @@ def build_prefix_lm_mask(
     device: torch.device,
     bidirectional_prefix: bool = True,
 ) -> torch.Tensor:
-    """Build per-sample attention mask of shape (B, L, L).
-
-    Returns boolean mask where True indicates masked (disallowed):
-    - When bidirectional_prefix=True (default E0): positions j < prefix_len are
-      visible to all positions; j >= prefix_len follow causal masking (j <= i).
-    - When bidirectional_prefix=False (ablation E3): pure causal masking throughout.
-    """
+    """Build per-sample attention mask of shape (B, L, L)."""
     bsz = prefix_lengths.size(0)
     idx = torch.arange(seq_len, device=device)
     causal = idx.unsqueeze(0) > idx.unsqueeze(1)  # (L, L)
@@ -79,7 +73,6 @@ class RadicalARViT(nn.Module):
 
         self.token_embed = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
         self.pos_embed = nn.Embedding(max_seq_len, d_model)
-        # Slot ID embedding (0..max_slots-1, plus index max_slots for non-radical steps)
         self.slot_embed = nn.Embedding(max_slots + 1, d_model)
         self.no_slot_idx = max_slots
         self.drop = nn.Dropout(dropout)
@@ -164,7 +157,7 @@ class RadicalARViT(nn.Module):
             ignore_index=-100,
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def extract_cross_attention(
         self,
         image: torch.Tensor,
@@ -172,11 +165,7 @@ class RadicalARViT(nn.Module):
         blank_slot_ids: Sequence[int],
         radical_ids: Sequence[int],
     ) -> torch.Tensor:
-        """Extract last-layer cross-attention heatmaps for each radical step.
-
-        Returns:
-            Tensor of shape (num_blanks, grid_size, grid_size) averaged across heads.
-        """
+        """Extract last-layer cross-attention heatmaps for each radical step."""
         if image.dim() == 3:
             image = image.unsqueeze(0)
         device = image.device
@@ -214,16 +203,12 @@ class RadicalARViT(nn.Module):
         finally:
             last_layer._mha_block = orig_mha  # type: ignore[method-assign]
 
-        # weights shape: (1, L, N_patches)
         weights = captured[0][0]
         g = self.encoder.grid_size
-        step_maps = []
-        for j in range(len(blank_slot_ids)):
-            pos = plen - 1 + j
-            step_maps.append(weights[pos].reshape(g, g))
+        step_maps = [weights[plen - 1 + j].reshape(g, g) for j in range(len(blank_slot_ids))]
         return torch.stack(step_maps, dim=0)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate_radicals(
         self,
         image: torch.Tensor,
@@ -231,62 +216,75 @@ class RadicalARViT(nn.Module):
         blank_slot_ids: Sequence[int],
         allowed_radical_ids: Optional[Sequence[int]] = None,
         valid_sequences: Optional[Sequence[Sequence[int]]] = None,
+        trie: Optional[Dict[Tuple[int, ...], List[int]]] = None,
         beam_size: int = 4,
     ) -> List[Tuple[List[int], float]]:
-        """Autoregressively decode radicals for each <BLANK> slot using beam search."""
+        """Autoregressively decode radicals using batched beam search.
+
+        Evaluates all active beams in a single batched decoder forward pass per step.
+        """
         device = image.device
-        memory = self.encoder(image)
+        memory = self.encoder(image)  # (1, N_patches, d_model)
         num_blanks = len(blank_slot_ids)
         plen = len(prefix_ids)
 
-        trie: Optional[Dict[Tuple[int, ...], set[int]]] = None
-        if valid_sequences:
-            trie = {}
+        if trie is None and valid_sequences:
+            tmp_trie: Dict[Tuple[int, ...], set[int]] = {}
             for seq in valid_sequences:
                 if len(seq) != num_blanks:
                     continue
                 for step in range(num_blanks):
-                    key = tuple(seq[:step])
-                    trie.setdefault(key, set()).add(seq[step])
+                    tmp_trie.setdefault(tuple(seq[:step]), set()).add(seq[step])
+            trie = {k: sorted(v) for k, v in tmp_trie.items()}
+
+        allowed_mask_vec: Optional[torch.Tensor] = None
+        if allowed_radical_ids is not None:
+            allowed_mask_vec = torch.full((self.vocab_size,), float("-inf"), device=device)
+            allowed_mask_vec[list(allowed_radical_ids)] = 0.0
 
         beams: List[Tuple[List[int], float]] = [([], 0.0)]
 
         for step in range(num_blanks):
+            num_beams = len(beams)
+            seq_len = plen + step
+            batch_seqs = [list(prefix_ids) + gen for gen, _ in beams]
+            dec_in = torch.tensor(batch_seqs, dtype=torch.long, device=device)
+
+            slots_row = [-1] * seq_len
+            for j in range(step + 1):
+                slots_row[plen - 1 + j] = blank_slot_ids[j]
+            slot_tensor = torch.tensor([slots_row], dtype=torch.long, device=device).expand(
+                num_beams, -1
+            )
+            plen_tensor = torch.full((num_beams,), plen, dtype=torch.long, device=device)
+            mem_batch = memory.expand(num_beams, -1, -1)
+
+            logits = self.decode_from_memory(
+                memory=mem_batch,
+                decoder_input=dec_in,
+                step_slot_ids=slot_tensor,
+                prefix_lengths=plen_tensor,
+            )
+            step_log_probs_batch = F.log_softmax(logits[:, -1, :], dim=-1)  # (num_beams, V)
+
             candidates: List[Tuple[List[int], float]] = []
-            for generated, score in beams:
-                seq_in = list(prefix_ids) + generated
-                dec_in = torch.tensor([seq_in], dtype=torch.long, device=device)
-                slots = [-1] * len(seq_in)
-                for j in range(step + 1):
-                    slots[plen - 1 + j] = blank_slot_ids[j]
-                slot_tensor = torch.tensor([slots], dtype=torch.long, device=device)
-                plen_tensor = torch.tensor([plen], dtype=torch.long, device=device)
-
-                logits = self.decode_from_memory(
-                    memory=memory,
-                    decoder_input=dec_in,
-                    step_slot_ids=slot_tensor,
-                    prefix_lengths=plen_tensor,
-                )
-                step_log_probs = F.log_softmax(logits[0, -1], dim=-1)
-
+            for b_idx, (generated, score) in enumerate(beams):
+                lp = step_log_probs_batch[b_idx]
                 permitted: Optional[Sequence[int]] = None
                 if trie is not None:
-                    allowed_set = trie.get(tuple(generated))
-                    if allowed_set:
-                        permitted = sorted(allowed_set)
-                if permitted is None and allowed_radical_ids is not None:
-                    permitted = allowed_radical_ids
-
+                    permitted = trie.get(tuple(generated))
                 if permitted is not None:
-                    mask = torch.full_like(step_log_probs, float("-inf"))
-                    mask[list(permitted)] = step_log_probs[list(permitted)]
-                    step_log_probs = mask
+                    masked = torch.full_like(lp, float("-inf"))
+                    masked[list(permitted)] = lp[list(permitted)]
+                    lp = masked
+                elif allowed_mask_vec is not None:
+                    lp = lp + allowed_mask_vec
 
-                k = min(beam_size, int((step_log_probs > float("-inf")).sum().item()))
+                valid_count = int((lp > float("-inf")).sum().item())
+                k = min(beam_size, valid_count)
                 if k == 0:
                     continue
-                top_vals, top_ids = torch.topk(step_log_probs, k=k)
+                top_vals, top_ids = torch.topk(lp, k=k)
                 for val, tok_id in zip(top_vals.tolist(), top_ids.tolist()):
                     candidates.append((generated + [tok_id], score + val))
 

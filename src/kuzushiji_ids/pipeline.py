@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -18,6 +18,7 @@ from .ids_tree import (
     truncate_tree,
 )
 from .models import RadicalARViT, StructureViT
+from .train_utils import amp_autocast
 from .vocab import BOS_TOKEN, EOS_TOKEN, PAD_TOKEN, SEP_TOKEN, UNK_TOKEN, Vocabulary
 
 _NON_RADICAL_SPECIALS = {PAD_TOKEN, BOS_TOKEN, SEP_TOKEN, EOS_TOKEN, UNK_TOKEN, "<BLANK>", *IDCS}
@@ -53,6 +54,7 @@ class TwoStageIDSPipeline:
         use_grammar_repair: bool = True,
         use_trie_constraint: bool = True,
         beam_size: int = 4,
+        amp_dtype: Optional[torch.dtype] = None,
     ) -> None:
         self.stage1 = stage1_model.eval()
         self.stage2 = stage2_model.eval()
@@ -63,66 +65,78 @@ class TwoStageIDSPipeline:
         self.use_grammar_repair = use_grammar_repair
         self.use_trie_constraint = use_trie_constraint
         self.beam_size = beam_size
+        self.amp_dtype = amp_dtype
 
         self.allowed_radical_ids = [
             i
             for i, tok in enumerate(stage2_vocab.tokens)
             if tok not in _NON_RADICAL_SPECIALS
         ]
+        # Lazy per-skeleton Trie cache so each unique skeleton Trie is built at most once
+        self._trie_cache: Dict[Tuple[str, ...], Optional[Dict[Tuple[int, ...], List[int]]]] = {}
 
-    @torch.no_grad()
+    def _get_skeleton_trie(
+        self, skeleton_tokens: List[str], num_blanks: int
+    ) -> Optional[Dict[Tuple[int, ...], List[int]]]:
+        key = tuple(skeleton_tokens)
+        if key in self._trie_cache:
+            return self._trie_cache[key]
+        rad_tuples = self.matcher.allowed_radicals_for_skeleton(skeleton_tokens)
+        tmp_trie: Dict[Tuple[int, ...], set[int]] = {}
+        tok2id = self.stage2_vocab.token_to_id
+        for r_tuple in rad_tuples:
+            if len(r_tuple) != num_blanks or not all(r in tok2id for r in r_tuple):
+                continue
+            seq = [tok2id[r] for r in r_tuple]
+            for step in range(num_blanks):
+                tmp_trie.setdefault(tuple(seq[:step]), set()).add(seq[step])
+        built = {k: sorted(v) for k, v in tmp_trie.items()} if tmp_trie else None
+        self._trie_cache[key] = built
+        return built
+
+    @torch.inference_mode()
     def predict_single(
         self,
         image: torch.Tensor,
         top_k: int = 5,
         oracle_ids: Optional[str] = None,
     ) -> PredictionResult:
-        """Run end-to-end prediction on a single (1, C, 128, 128) tensor.
-
-        If `oracle_ids` is provided, bypasses Stage 1 and feeds the ground-truth
-        skeleton directly into Stage 2 (Sanity Check 3: Oracle Structure upper bound).
-        """
+        """Run end-to-end prediction on a single (1, C, 128, 128) tensor."""
         if image.dim() == 3:
             image = image.unsqueeze(0)
 
-        if oracle_ids is not None:
-            node = truncate_tree(parse_ids(oracle_ids), max_depth=self.max_depth)
-            slots = encode_skeleton_to_slots(node, max_depth=self.max_depth)
-        elif self.use_grammar_repair:
-            slots = self.stage1.predict_valid_slots(
-                image, self.structure_vocab.tokens, max_depth=self.max_depth
-            )[0]
-        else:
-            # Ablation E1: raw argmax slots without top-down grammar repair
-            logits = self.stage1(image)[0]
-            raw_ids = logits.argmax(dim=-1).tolist()
-            slots = [self.structure_vocab.tokens[i] for i in raw_ids]
+        with amp_autocast(image.device, self.amp_dtype):
+            if oracle_ids is not None:
+                node = truncate_tree(parse_ids(oracle_ids), max_depth=self.max_depth)
+                slots = encode_skeleton_to_slots(node, max_depth=self.max_depth)
+            elif self.use_grammar_repair:
+                slots = self.stage1.predict_valid_slots(
+                    image, self.structure_vocab.tokens, max_depth=self.max_depth
+                )[0]
+            else:
+                logits = self.stage1(image)[0]
+                raw_ids = logits.argmax(dim=-1).tolist()
+                slots = [self.structure_vocab.tokens[i] for i in raw_ids]
 
-        skeleton_tokens, blank_slot_ids = decode_slots_to_skeleton(
-            slots, max_depth=self.max_depth
-        )
+            skeleton_tokens, blank_slot_ids = decode_slots_to_skeleton(
+                slots, max_depth=self.max_depth
+            )
 
-        valid_sequences: Optional[List[List[int]]] = None
-        if self.use_trie_constraint:
-            rad_tuples = self.matcher.allowed_radicals_for_skeleton(skeleton_tokens)
-            encoded_seqs: List[List[int]] = []
-            for r_tuple in rad_tuples:
-                if all(r in self.stage2_vocab.token_to_id for r in r_tuple):
-                    encoded_seqs.append(
-                        [self.stage2_vocab.token_to_id[r] for r in r_tuple]
-                    )
-            if encoded_seqs:
-                valid_sequences = encoded_seqs
+            trie = (
+                self._get_skeleton_trie(skeleton_tokens, len(blank_slot_ids))
+                if self.use_trie_constraint
+                else None
+            )
 
-        prefix_ids = self.stage2_vocab.encode([BOS_TOKEN, *skeleton_tokens, SEP_TOKEN])
-        beams = self.stage2.generate_radicals(
-            image=image,
-            prefix_ids=prefix_ids,
-            blank_slot_ids=blank_slot_ids,
-            allowed_radical_ids=self.allowed_radical_ids,
-            valid_sequences=valid_sequences,
-            beam_size=self.beam_size,
-        )
+            prefix_ids = self.stage2_vocab.encode([BOS_TOKEN, *skeleton_tokens, SEP_TOKEN])
+            beams = self.stage2.generate_radicals(
+                image=image,
+                prefix_ids=prefix_ids,
+                blank_slot_ids=blank_slot_ids,
+                allowed_radical_ids=self.allowed_radical_ids,
+                trie=trie,
+                beam_size=self.beam_size,
+            )
 
         if beams:
             best_rad_ids, best_log_prob = beams[0]
